@@ -1,14 +1,7 @@
-There has been some interest around how to use the osullivan gem to generate manifests, so I have decided to write a blog post that will document my experience and hopefully be of some use to others who want to start using osullivan.  In this post, I will step through the process of cooking up a utility app that will turn structured data in the METS format into IIIF Presentation API manifests.  
+There has been some interest around how to get existing objects with structural metadata into IIIF Presentation format for use in IIIF-compatible page turners.  I have decided to document my own efforts in hopes that others can see how osullivan is used for this purpose.  Below is a recipe for a barebones Rails 4 utility app that will make a simple object out of a METS file, and serve it up as a IIIF manifest when requested.  If you have a basic understanding of Rails you should be able to follow along, or if you're only interested in using osullivan, skip to the Building the Manifest section.
 
-Since we are "cleaning up" the extensive METS data to make it "presentable" on the web, I'm calling the app "spiiiffy".  Our infrastructure already has lots of support for Rails apps, so I'm going to go with the flow and use ruby 2.0.0p451 paired with Rails 4.2.0.  Here we go:
-
-```
-rails new spiiiffy
-```
-
-Spiiiffy will need to take a URL that provides a METS document, use the nokogiri to parse the XML data, and use the osullivan gem to create the Presentation API manifest structure.  Then it will need to store both datastreams and deliver either depending on the request.
-
-So we modify our Gemfile by adding these lines:
+## Setting up the App
+The two tools we will need for the job are Nokogiri for parsing the METS XML and osullivan for building the IIIF Manifest.  After creating your new app, add the following lines to your Gemfile:
 
 ```
 ...
@@ -25,27 +18,16 @@ gem 'osullivan', '>= 0.0.3'
 Let's generate our Metadata model and run the migration to create the table:
 
 ```
-rails generate scaffold Metadata mets:longtext manifest:longtext title:string
+rails generate scaffold Metadata mets:longtext manifest:longtext title:string objid:string
 bundle exec rake db:migrate
 ```
 
-Add the accessors to the model:
-
-```
-class Metadatum < ActiveRecord::Base
-  attr_accessor :mets, :manifest, :title, :objid
-  ...
-
-  ...
-end
-```
-
-Before saving, extract the title and objid from the record for human and computer usability:
+So, the idea is that we can create a new object by pasting a METS file into a text box.  When saved, the app will extract the title and objid from the METS, and generate a Manifest that will be served when '.json' is tacked onto the end of the object's "show" URL.  We will deal with the ```make_manifest``` method later, but we can add it to the callback list:
 
 ```
 ...
-  before_create :set_title, :set_objid
-  before_update :set_title, :set_objid
+before_create :set_title, :set_objid, :make_manifest
+before_update :set_title, :set_objid, :make_manifest
 
   private
     def set_title
@@ -64,7 +46,7 @@ Before saving, extract the title and objid from the record for human and compute
 
 ```
 
-We're going to make sure that we can get to the object using the OBJID instead of the Rails internal id.
+Next, we're going to make sure that we can get to the object using the OBJID instead of the Rails internal id.  We will use the objid to allow the new app to play nice with the rest of our infrastructure which uses the persistent "objid" identifier to refer to objects.
 
 ```
 ...
@@ -73,13 +55,14 @@ We're going to make sure that we can get to the object using the OBJID instead o
     objid
   end
 
-  #validates_format_of :objid, :with => /\A[a-z].+\z/
+  #our objid is a string, so if it's an integer, then fall back to find the object via the Rails ID 
   def self.find(input)
     input.to_i == 0 ? find_by_objid(input) : super
   end
 
 ...
 ```
+## Building the Manifest
 
 Start building a manifest with osullivan
 
@@ -96,29 +79,30 @@ Start building a manifest with osullivan
     end
 ...
 ```
- Note: for some reason, I needed to add ``` require 'iiif/presentation' ``` to the top of the model file even though it's in the Gemfile.  May not be loading correctly.
+_**Note:** for some reason, I needed to add ``` require 'iiif/presentation' ``` to the top of the model file even though it's in the Gemfile.  May not be loading correctly._
 
- I should probably write a test for this, but just to quickly check to make sure it's working, I spun up the rails server and noticed the json data in the manifest textarea when attempting to edit a record.  Huzzzaaah, a baby manifest!
+I spun up the rails server and noticed the json data in the manifest textarea after creating a record.  Huzzzaaah! A baby manifest!  While we're at it, let's add a Sequence:
 
-Now we're starting to really get our hands dirty, and it's probably time to refactor some things. For example, in both set_title and set_objid we are doing the same thing:
-
-```mets_doc  = Nokogiri::XML(self.mets)```
-
-We should pull these duplicate steps out and when initialized we create a Nokogiri nodeset object that's accessible to all methods within this class.  I don't know how to do this yet.
-
-We will put off the refactoring for the moment in the interest of working code. The next step is to iterate over the mets:structMap and add canvases to our baby manifest. So, yet again, we create a Nokogiri doc from the METS, get our ordered list, and also grab all the image files from the fileSec:
+```
+# make a sequence
+sequence = IIIF::Presentation::Sequence.new()
+sequence['@id'] = "#{m['@id']}/seq/"
+m.sequences << sequence
+```
+## Dealing with METS
+Now we're starting to really get our hands dirty.  The next step is to iterate over the mets:structMap and add sequences and canvases and images to grow our baby manifest. So, yet again, we create a Nokogiri doc from the METS, get our ordered list, and also grab all the image files from the fileSec:
 
 ```
 mets_doc  = Nokogiri::XML(self.mets)
 
-#get structMap ... start with ordered list
+#get structMap ... start with ordered image list
 ol = mets_doc.xpath('//mets:structMap/mets:div/mets:div[@TYPE="OrderedList"]/mets:div', 'mets' => 'http://www.loc.gov/METS/')
 
 #get fileSec
 files = mets_doc.xpath('//mets:fileSec/mets:fileGrp[@USE="deliverables"]/mets:file', 'mets' => 'http://www.loc.gov/METS/', 'xlink' => 'http://www.w3.org/1999/xlink')
 ```
 
-Our mets:file references have two different identifiers in addition to a URN associated with them.  One identifier (@ADMID) is used by mets:techMD and the other (@ID) is usec by mets:structMap.  In order to easily work access both, I'm going to create a hash with both of these identifiers and grab our :
+Our mets:file references have two different identifiers in addition to a URN associated with them.  One identifier (@ADMID) is used by the mets:techMD section and the other (@ID) is used by mets:structMap section.  In order to easily access both sections from our file, I'm going to create a hash with both of these identifiers:
 
 ```
 files_hash = Hash.new
@@ -129,7 +113,7 @@ files.each do |file|
   files_hash[fid] = fadmid
 end  
 ```
-Ok, so it's easy to get the label and order number from our structMap, and we can use that file_hash to get at the image dimensions to set on each canvas: 
+It's trivial to get the label and order number from our structMap, and now we can use that file_hash to get at the image dimensions to set on each canvas: 
 
 ```
 ol.each do |item|
@@ -144,8 +128,9 @@ ol.each do |item|
 
         img_width = mets_doc.xpath(iw, 'mets' => 'http://www.loc.gov/METS/').to_s
         img_height = mets_doc.xpath(ih, 'mets' => 'http://www.loc.gov/METS/').to_s
-		# let's print out the img_width to make sure this is working...
-		puts img_width
+	
+         # let's print out the img_width to make sure this is working...
+	puts img_width
 end
 ```
 Uh oh!  Nothing!  Looking at the mets:techMD section I think there's a namespace issue in getting at our image dimensions:
@@ -167,7 +152,7 @@ Uh oh!  Nothing!  Looking at the mets:techMD section I think there's a namespace
 </mets:techMD>
 ```
 
-Yes, there's probably a better way to do this, but I don't mind being a bit sloppy here in the interest of getting working code.  I'm going to clone the mets_doc and wipe out the namespaces for this one step:
+I'm sure there's a better way to do this, but I don't mind being a bit sloppy here in the interest of getting working code.  I'm going to clone the mets_doc and wipe out the namespaces with Nokogiri's ```remove_namespaces``` method for this one step:
 
 ```
 slop = mets_doc.clone
@@ -185,58 +170,72 @@ ol.each do |item|
 
         img_width = slop.xpath(iw, 'mets' => 'http://www.loc.gov/METS/').to_s
         img_height = slop.xpath(ih, 'mets' => 'http://www.loc.gov/METS/').to_s
-		# let's print out the img_width to make sure this is working...
-		puts img_width
+	
+        # let's print out the img_width to make sure this is working...
+	puts img_width
 end
 ```
-
-Hooray! Now we can remove our puts statement and actually add all this data to the Canvas.  The full block would look like this:
+## Adding Canvases
+Hooray, it works! Now we can remove our puts statement and actually add all this data to the Canvas.  The full block would look like this:
 ```
-      ol.each do |item|
-        label = item.xpath('string(@LABEL)', 'mets' => 'http://www.loc.gov/METS/')
-        order = item.xpath('string(@ORDER)', 'mets' => 'http://www.loc.gov/METS/')
-        item_id = item.xpath('string(mets:fptr/@FILEID)', 'mets' => 'http://www.loc.gov/METS/')
+ol.each do |item|
+  label = item.xpath('string(@LABEL)', 'mets' => 'http://www.loc.gov/METS/')
+  order = item.xpath('string(@ORDER)', 'mets' => 'http://www.loc.gov/METS/')
+  item_id = item.xpath('string(mets:fptr/@FILEID)', 'mets' => 'http://www.loc.gov/METS/')
+  #the techmd uses the ADMID so we need to use our files_hash as a "lookup table"
+  item_aid = files_hash[item_id]
 
-        item_aid = files_hash[item_id]
+  iw = '//techMD[@ID="' + item_aid + '"]//imageWidth/text()'
+  ih = '//techMD[@ID="' + item_aid + '"]//imageHeight/text()'
+  i_urn = '//mets:file[@ADMID="' + item_aid +'"]/mets:FLocat/@xlink:href'
 
-        iw = '//techMD[@ID="' + item_aid + '"]//imageWidth/text()'
-        ih = '//techMD[@ID="' + item_aid + '"]//imageHeight/text()'
+  img_width = slop.xpath(iw, 'mets' => 'http://www.loc.gov/METS/').to_s
+  img_height = slop.xpath(ih, 'mets' => 'http://www.loc.gov/METS/').to_s
+  img_id = mets_doc.xpath(i_urn, 'mets' => 'http://www.loc.gov/METS/', 'xlink' => 'http://www.w3.org/1999/xlink').to_s.sub(/^urn:pudl:images:deliverable:/,'')
 
-        img_width = slop.xpath(iw, 'mets' => 'http://www.loc.gov/METS/').to_s
-        img_height = slop.xpath(ih, 'mets' => 'http://www.loc.gov/METS/').to_s
+  canvas = IIIF::Presentation::Canvas.new()
+  canvas['@id'] = "#{m['@id']}/canvas/#{order}"
 
-        canvas = IIIF::Presentation::Canvas.new()
+  canvas.width = img_width.to_i
+  canvas.height = img_height.to_i
+  canvas.label = label
 
-        canvas['@id'] = "#{m['@id']}/canvas/#{order}"
+  # placeholder: put the code for adding images here
 
-        canvas.width = img_width.to_i
-        canvas.height = img_height.to_i
-        canvas.label = label
-
-        # put the code for grabbing images here
-
-        m.sequences << canvas
-        self.manifest = m.to_json(pretty:false)
-      end
+  m.sequences.first.canvases << canvas
+  self.manifest = m.to_json(pretty:false)
+end
 ```
-
-So, that is a long block.  In fact, we're going to need to make it longer because in the same pass we are going to want to add the Images to the Canvas before adding it to ```m.sequences```:
-
-```
-i_urn = '//mets:file[@ADMID="' + item_aid +'"]/mets:FLocat/@xlink:href'
-img_id = mets_doc.xpath(i_urn, 'mets' => 'http://www.loc.gov/METS/', 'xlink' => 'http://www.w3.org/1999/xlink').to_s.sub(/^urn:pudl:images:deliverable:/,'')
-
-i = IIIF::Presentation::ImageResource.new()
-
-i['@id'] = "http://libimages.princeton.edu/loris2/#{img_id}/full/#{img_width},#{img_height}/0/default.jpg"
-i.format = "image/jpeg"
-i.width = canvas.width
-i.height = canvas.height
-
-r = IIIF::Presentation::Resource.new('@type' => 'oa:Annotation', 'motivation' => 'sc:painting', '@id' => '#{canvas["@id"]}/images', 'resource' => i)
-
-canvas.images << r
+## Adding Images
+So, that is a long block.  In fact, we're going to need to make it longer because in the same pass we are going to want to add the Images to the Canvas before adding it to the sequence (see the "placeholder" comment in the last example):
 
 ```
+...
+service = IIIF::Presentation::Resource.new('@context' => 'http://iiif.io/api/image/2/context.json', 'profile' => 'http://iiif.io/api/image/2/level2.json', '@id' => "http://libimages.princeton.edu/loris2/#{img_id}")
 
-Ok, we have to do one more thing before we can have a workable IIIF Manifest: add the service information.
+image = IIIF::Presentation::ImageResource.new()
+
+image['@id'] = "http://libimages.princeton.edu/loris2/#{img_id}/full/#{img_width},#{img_height}/0/default.jpg"
+image.format = "image/jpeg"
+image.width = canvas.width
+image.height = canvas.height
+image.service = service
+
+images = IIIF::Presentation::Resource.new('@type' => 'oa:Annotation', 'motivation' => 'sc:painting', '@id' => "#{canvas['@id']}/images", 'resource' => image)
+
+canvas.images << images
+...
+```
+## Wrapping Up
+You'll probably want to clean up your Views so that it's not spilling giant text blobs of metadata to the "show" view, and so you can't actually edit the Manifest.  The last thing we want to do is make sure it's serving up just the manifest when a json request is made to the object.  So, in the ```metadata_controller.rb``` file you can flesh out the show like this:
+
+```
+  def show
+    respond_to do |format|
+      format.html { render :show }
+      format.json { render :json => @metadatum.manifest}
+    end
+  end
+```
+
+And there you have it!
