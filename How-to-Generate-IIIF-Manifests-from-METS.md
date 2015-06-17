@@ -207,7 +207,7 @@ ol.each do |item|
 end
 ```
 ## Adding Images
-So, that is a long block.  In fact, we're going to need to make it longer because in the same pass we are going to want to add the Images to the Canvas before adding it to the sequence (see the "placeholder" comment in the last example):
+So, that is a long block.  In fact, we're going to need to make it longer because in the same pass we are going to want to add the Images to the Canvas before adding it to the sequence.  The following code replaces the "placeholder" comment in the previous example:
 
 ```
 ...
@@ -238,4 +238,4 @@ You'll probably want to clean up your Views so that it's not spilling giant text
   end
 ```
 
-And there you have it!
+And there you have it, we just made our METS presentable.  Spiiiffy!  Fork the [full app](https://github.com/sdellis/spiiiffy) and modify it for your own purposes. 
