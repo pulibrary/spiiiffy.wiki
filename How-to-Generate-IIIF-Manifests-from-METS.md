@@ -74,8 +74,8 @@ Start building a manifest with osullivan
         '@id' => 'http://localhost:3000/metadata/#{self.objid}',
         'label' => self.title
       }
-      # Any options you add are added to the object
-      self.manifest = IIIF::Presentation::Manifest.new(seed)
+      m = IIIF::Presentation::Manifest.new(seed)
+      self.manifest = m.to_json(pretty:false)
     end
 ...
 ```
